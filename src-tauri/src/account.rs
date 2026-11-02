@@ -148,30 +148,54 @@ pub(crate) fn set_web_base_override(override_value: String) -> Result<String, St
     Ok(url)
 }
 
+/// The device token as last read from or written to the OS keychain: `None`
+/// until the first read, then `Some(token or no token)`. The keychain is read
+/// once per run, not per request: on Windows, thousands of `CredReadW` calls
+/// a day from several threads crashed the app inside `sechost`. Every keychain
+/// call goes through this lock, one at a time.
+static TOKEN: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+fn token_cache() -> std::sync::MutexGuard<'static, Option<Option<String>>> {
+    TOKEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn store_token(token: &str) -> Result<(), String> {
+    let mut cache = token_cache();
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_TOKEN_USER)
         .map_err(|e| format!("Keyring entry error: {e}"))?;
     entry
         .set_password(token)
-        .map_err(|e| format!("Keyring store error: {e}"))
+        .map_err(|e| format!("Keyring store error: {e}"))?;
+    *cache = Some(Some(token.to_string()));
+    Ok(())
 }
 
 pub(crate) fn get_token() -> Result<Option<String>, String> {
+    let mut cache = token_cache();
+    if let Some(token) = cache.as_ref() {
+        return Ok(token.clone());
+    }
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_TOKEN_USER)
         .map_err(|e| format!("Keyring entry error: {e}"))?;
-    match entry.get_password() {
-        Ok(pw) => Ok(Some(pw)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(format!("Keyring read error: {e}")),
-    }
+    let token = match entry.get_password() {
+        Ok(pw) => Some(pw),
+        Err(keyring::Error::NoEntry) => None,
+        // Not cached: asked again next time.
+        Err(e) => return Err(format!("Keyring read error: {e}")),
+    };
+    *cache = Some(token.clone());
+    Ok(token)
 }
 
 pub(crate) fn delete_token() -> Result<(), String> {
+    let mut cache = token_cache();
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_TOKEN_USER)
         .map_err(|e| format!("Keyring entry error: {e}"))?;
     match entry.delete_credential() {
-        Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => Ok(()), // already gone
+        Ok(()) | Err(keyring::Error::NoEntry) => {
+            *cache = Some(None);
+            Ok(())
+        }
         Err(e) => Err(format!("Keyring delete error: {e}")),
     }
 }
@@ -318,8 +342,11 @@ pub(crate) async fn disconnect_profile(app_handle: tauri::AppHandle) -> Result<(
 /// a Quads Lab token; the 2.0 server only accepts `dvd_` device tokens.
 pub(crate) fn migrate_legacy_token(app: &tauri::AppHandle) {
     use tauri_plugin_store::StoreExt;
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, LEGACY_KEYRING_TOKEN_USER) {
-        let _ = entry.delete_credential();
+    {
+        let _keychain = token_cache();
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, LEGACY_KEYRING_TOKEN_USER) {
+            let _ = entry.delete_credential();
+        }
     }
     if let Ok(store) = app.store(STORE_FILE) {
         if let Some(profile) = store.get("profile") {
@@ -607,6 +634,19 @@ pub(crate) async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keychain is asked once: later reads come from memory, and a
+    /// store or delete updates both. (keyring's mock store keeps nothing
+    /// between entries, so a cached read is the only way to see "tok".)
+    #[test]
+    fn the_token_is_read_from_the_keychain_once() {
+        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        store_token("tok").unwrap();
+        assert_eq!(get_token().unwrap().as_deref(), Some("tok"));
+        assert_eq!(get_token().unwrap().as_deref(), Some("tok"));
+        delete_token().unwrap();
+        assert_eq!(get_token().unwrap(), None);
+    }
 
     #[test]
     fn app_id_matches_the_tauri_configs() {
